@@ -30,7 +30,7 @@ import pystray
 API_URL = "https://go-re.ru/api.php?mode=media"
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 SETTINGS_KEY = r"Software\REimg"
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.0.1"
 
 
 def asset_path(name):
