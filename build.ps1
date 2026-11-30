@@ -7,7 +7,7 @@ if ($LASTEXITCODE -ne 0) {
 }
 
 python -m PyInstaller --noconfirm --clean --onefile --windowed `
-    --name "REimg-1.0.0" `
+    --name "REimg-1.0.1" `
     --icon "assets\reimg.ico" `
     --add-data "assets\reimg-app.png;assets" `
     --add-data "assets\reimg.ico;assets" `
