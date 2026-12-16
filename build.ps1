@@ -1,17 +1,10 @@
 $ErrorActionPreference = "Stop"
 Set-Location $PSScriptRoot
-python -m pip install -r requirements.txt
+cargo build --release
 if ($LASTEXITCODE -ne 0) {
-    throw "Не удалось установить зависимости. Проверьте выбранный Python и повторите сборку."
+    throw "Сборка RE:img завершилась с ошибкой."
 }
-
-python -m PyInstaller --noconfirm --clean --onefile --windowed `
-    --name "REimg-1.3.2" `
-    --icon "assets\reimg.ico" `
-    --add-data "assets\reimg-app.png;assets" `
-    --add-data "assets\reimg.ico;assets" `
-    --hidden-import "pystray._win32" `
-    REimg.py
-if ($LASTEXITCODE -ne 0) {
-    throw "Сборка PyInstaller завершилась с ошибкой."
-}
+$version = (cargo metadata --offline --no-deps --format-version 1 | ConvertFrom-Json).packages[0].version
+$destination = Join-Path $PSScriptRoot "REimg-$version.exe"
+Copy-Item -LiteralPath .\target\release\reimg.exe -Destination $destination -Force
+Write-Host "Готово: $destination"

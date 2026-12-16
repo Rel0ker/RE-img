@@ -5,3 +5,5 @@ venv/
 build/
 dist/
 *.spec
+/target/
+/REimg-2.0.0.exe
