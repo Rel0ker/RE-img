@@ -99,8 +99,7 @@ impl Default for Settings {
 
 impl Settings {
     fn use_upload_fallback(&self) -> bool {
-        self.upload_fallback
-            .unwrap_or(ImageHost::from_label(&self.image_host) == ImageHost::GoRe)
+        self.upload_fallback.unwrap_or(true)
     }
 }
 
@@ -621,27 +620,29 @@ impl ReimgApp {
                 });
             } else {
                 card(ui, |ui| {
-                    heading(ui, "Хостинг изображений");
-                    egui::ComboBox::from_id_salt("image-host").width(300.0).selected_text(&draft.image_host).show_ui(ui, |ui| {
+                    heading(ui, "Резервный хостинг изображений");
+                    let preferred = ImageHost::from_label(&draft.image_host);
+                    let display_name = if preferred == ImageHost::GoRe { "Автоматически" } else { preferred.label() };
+                    ui.label(egui::RichText::new("Сначала go-re.ru, затем зеркало p.go-re.ru.").color(MUTED));
+                    egui::ComboBox::from_id_salt("image-host").width(300.0).selected_text(display_name).show_ui(ui, |ui| {
                         for provider in ImageHost::ALL {
                             let host = provider.label();
-                            let selected = draft.image_host == host;
-                            if ui.add_sized([300.0, 40.0], button(host, selected)).clicked() {
+                            let selected = preferred == provider;
+                            let label = if provider == ImageHost::GoRe { "Автоматически" } else { host };
+                            if ui.add_sized([300.0, 40.0], button(label, selected)).clicked() {
                                 draft.image_host = host.into();
                                 ui.close_menu();
                             }
                         }
                     });
                     let mut fallback = draft.use_upload_fallback();
-                    if ui.checkbox(&mut fallback, "При сбое пробовать другие хостинги").changed() {
+                    if ui.checkbox(&mut fallback, "При сбое пробовать сторонние хостинги").changed() {
                         draft.upload_fallback = Some(fallback);
                     }
                     if fallback {
-                        ui.label(egui::RichText::new("Резервные хостинги: ImgLink, go-re.ru, Catbox и Litterbox. Ссылки Litterbox действуют 72 часа.").color(MUTED));
-                    } else if ImageHost::from_label(&draft.image_host) == ImageHost::Litterbox {
-                        ui.label(egui::RichText::new("Ссылки Litterbox действуют 72 часа.").color(MUTED));
+                        ui.label(egui::RichText::new("После go-re.ru и зеркала: выбранный сервис, затем ImgLink, Catbox и Litterbox. Ссылки Litterbox действуют 72 часа.").color(MUTED));
                     }
-                    ui.label(egui::RichText::new("Для короткой ссылки используются go-re.ru, is.gd и clck.ru. Если сокращение недоступно, откроется прямая ссылка.").color(MUTED));
+                    ui.label(egui::RichText::new("Для короткой ссылки: go-re.ru, p.go-re.ru, is.gd, clck.ru. Если сокращение недоступно, откроется прямая ссылка.").color(MUTED));
                 });
             }
 
@@ -1483,6 +1484,94 @@ fn taskbar_bounds(monitor: Option<RECT>) -> Option<RECT> {
     })
 }
 
+const UPLOAD_CORNER_RADIUS: f32 = 9.0;
+
+fn shape_upload_window(ctx: &egui::Context, bar: RECT, width: f32, ppp: f32) {
+    use windows_sys::Win32::Graphics::Gdi::{CreateRoundRectRgn, SetWindowRgn};
+    let hwnd = window_for(UPLOAD_TITLE);
+    if hwnd.is_null() {
+        return;
+    }
+    unsafe {
+        let mut actual = RECT::default();
+        if GetWindowRect(hwnd, &mut actual) == 0 {
+            return;
+        }
+        let target_width = (width * ppp).round() as i32;
+        let target_height = bar.bottom - bar.top;
+        if actual.left != bar.left
+            || actual.top != bar.top
+            || actual.right - actual.left != target_width
+            || actual.bottom - actual.top != target_height
+        {
+            if SetWindowPos(
+                hwnd,
+                HWND_TOPMOST,
+                bar.left,
+                bar.top,
+                target_width,
+                target_height,
+                SWP_NOACTIVATE,
+            ) == 0
+            {
+                return;
+            }
+        }
+
+        // Clip the actual Win32 window. Some drivers discard the alpha of the secondary
+        // OpenGL surface, which otherwise produces a black rectangle behind the card.
+        let diameter = (2.0 * UPLOAD_CORNER_RADIUS * ppp).round() as i32;
+        let shape = (hwnd as usize, target_width, target_height, diameter);
+        let id = egui::Id::new("upload-window-shape");
+        if ctx.data_mut(|d| d.get_temp::<(usize, i32, i32, i32)>(id)) == Some(shape) {
+            return;
+        }
+        let region = CreateRoundRectRgn(
+            0,
+            0,
+            target_width + 1,
+            target_height + 1,
+            diameter,
+            diameter,
+        );
+        if !region.is_null() {
+            if SetWindowRgn(hwnd, region, 1) == 0 {
+                DeleteObject(region);
+            } else {
+                // A successful SetWindowRgn transfers ownership of the region to Windows.
+                ctx.data_mut(|d| d.insert_temp(id, shape));
+            }
+        }
+    }
+}
+
+fn upload_close_button(ui: &mut egui::Ui, rect: Rect) -> bool {
+    let response = ui
+        .interact(rect, egui::Id::new("upload-close"), egui::Sense::click())
+        .on_hover_text("Закрыть");
+    if response.hovered() {
+        ui.painter().rect_filled(rect, 6, OUTLINE);
+    }
+    let center = rect.center();
+    let size = 4.5;
+    let stroke = Stroke::new(1.5_f32, if response.hovered() { FG } else { MUTED });
+    ui.painter().line_segment(
+        [
+            center + Vec2::new(-size, -size),
+            center + Vec2::new(size, size),
+        ],
+        stroke,
+    );
+    ui.painter().line_segment(
+        [
+            center + Vec2::new(-size, size),
+            center + Vec2::new(size, -size),
+        ],
+        stroke,
+    );
+    response.clicked()
+}
+
 fn upload_progress(
     ctx: &egui::Context,
     monitor: Option<RECT>,
@@ -1509,16 +1598,7 @@ fn upload_progress(
             .with_taskbar(false)
             .with_resizable(false),
         move |ctx, _| {
-            let hwnd = window_for(UPLOAD_TITLE);
-            if !hwnd.is_null() {
-                let mut actual = RECT::default();
-                unsafe {
-                    if GetWindowRect(hwnd, &mut actual) != 0
-                        && (actual.left != bar.left || actual.top != bar.top || actual.bottom != bar.bottom) {
-                        SetWindowPos(hwnd, HWND_TOPMOST, bar.left, bar.top, (width * ppp) as i32, bar.bottom - bar.top, SWP_NOACTIVATE);
-                    }
-                }
-            }
+            shape_upload_window(ctx, bar, width, ppp);
             let mut state = notice.lock().unwrap();
             let expired = matches!(&*state, UploadNotice::Ready { expires, .. } if Instant::now() >= *expires);
             if expired || ctx.input(|i| i.viewport().close_requested()) {
@@ -1526,39 +1606,52 @@ fn upload_progress(
                 notify(&sender, WorkerMessage::DismissUpload(notice.clone()));
                 return;
             }
-            egui::CentralPanel::default().frame(egui::Frame::new()).show(ctx, |ui| {
-                let rect = ui.max_rect().shrink(1.0);
-                ui.painter().rect(rect, 9, CARD, Stroke::new(1.0_f32, OUTLINE), StrokeKind::Inside);
-                let body = rect.shrink2(Vec2::new(9.0, 3.0));
-                ui.allocate_new_ui(egui::UiBuilder::new().max_rect(body).layout(egui::Layout::left_to_right(egui::Align::Center)), |ui| {
-                    ui.spacing_mut().interact_size.y = (body.height() - 3.0).max(20.0);
-                    match &mut *state {
-                        UploadNotice::Running { percent, message } => {
-                            let text_width = (body.width() - 58.0).max(40.0);
-                            ui.add_sized([text_width, body.height()], egui::Label::new(egui::RichText::new(message.as_str()).size(13.0).color(FG)).truncate());
-                            ui.label(egui::RichText::new(format!("{percent}%")).size(15.0).strong().color(ACCENT));
-                            let track = Rect::from_min_max(rect.left_bottom() + Vec2::new(7.0, -4.0), rect.right_bottom() + Vec2::new(-7.0, -2.0));
-                            ui.painter().rect_filled(track, 1, CARD_ALT);
-                            let progress = Rect::from_min_size(track.min, Vec2::new(track.width() * f32::from(*percent) / 100.0, track.height()));
-                            ui.painter().rect_filled(progress, 1, ACCENT);
-                        }
-                        UploadNotice::Ready { url, copied, browser_failed, .. } => {
-                            let text = if *browser_failed { "100% · Ссылка готова" } else { "100% · Загружено" };
-                            ui.add_sized([(body.width() - 157.0).max(40.0), body.height()], egui::Label::new(egui::RichText::new(text).size(13.0).color(ACCENT)).truncate())
-                                .on_hover_text(if *browser_failed { "Браузер не открылся. Скопируйте ссылку." } else { url.as_str() });
-                            let label = if *copied { "Скопировано" } else { "Копировать" };
-                            if ui.add_sized([110.0, (body.height()-4.0).max(20.0)], egui::Button::new(egui::RichText::new(label).size(12.0).color(BG)).fill(ACCENT).corner_radius(6)).on_hover_text(url.as_str()).clicked() {
-                                *copied = Clipboard::new().and_then(|mut clipboard| clipboard.set_text(url.as_str())).is_ok();
-                            }
-                            if ui.small_button("×").clicked() { notify(&sender, WorkerMessage::DismissUpload(notice.clone())); }
-                        }
-                        UploadNotice::Failed { message } => {
-                            ui.add_sized([(body.width()-34.0).max(40.0), body.height()], egui::Label::new(egui::RichText::new("Не удалось загрузить").color(Color32::from_rgb(255,171,157))).truncate()).on_hover_text(message.as_str());
-                            if ui.small_button("×").clicked() { notify(&sender, WorkerMessage::DismissUpload(notice.clone())); }
-                        }
+            let mut dismiss = false;
+            egui::CentralPanel::default().frame(egui::Frame::new().fill(CARD)).show(ctx, |ui| {
+                let rect = ui.max_rect();
+                ui.painter().rect_stroke(rect, UPLOAD_CORNER_RADIUS as u8, Stroke::new(1.0_f32, OUTLINE), StrokeKind::Inside);
+                let body = rect.shrink2(Vec2::new(12.0, 5.0));
+                let gap = 8.0;
+                let close_size = body.height().min(28.0);
+                let close_rect = Rect::from_center_size(Pos2::new(body.right() - close_size / 2.0, body.center().y), Vec2::splat(close_size));
+                let label_to = |right: f32| Rect::from_min_max(body.min, Pos2::new(right, body.bottom()));
+                ui.spacing_mut().interact_size.y = body.height();
+                ui.spacing_mut().button_padding = Vec2::new(8.0, 3.0);
+                match &mut *state {
+                    UploadNotice::Running { percent, message } => {
+                        let percent_rect = Rect::from_min_max(Pos2::new(body.right() - 52.0, body.top()), body.max);
+                        ui.put(label_to(percent_rect.left() - gap), egui::Label::new(egui::RichText::new(message.as_str()).size(13.0).color(FG)).truncate());
+                        ui.put(percent_rect, egui::Label::new(egui::RichText::new(format!("{percent}%")).size(15.0).strong().color(ACCENT)));
+                        let track = Rect::from_min_max(rect.left_bottom() + Vec2::new(8.0, -4.0), rect.right_bottom() + Vec2::new(-8.0, -2.0));
+                        ui.painter().rect_filled(track, 1, CARD_ALT);
+                        let progress = Rect::from_min_size(track.min, Vec2::new(track.width() * f32::from(*percent) / 100.0, track.height()));
+                        ui.painter().rect_filled(progress, 1, ACCENT);
                     }
-                });
+                    UploadNotice::Ready { url, copied, browser_failed, .. } => {
+                        let copy_rect = Rect::from_center_size(
+                            Pos2::new(close_rect.left() - gap - 57.0, body.center().y),
+                            Vec2::new(114.0, (body.height() - 4.0).max(18.0)),
+                        );
+                        let text = if *browser_failed { "100% · Ссылка готова" } else { "100% · Загружено" };
+                        ui.put(label_to(copy_rect.left() - gap), egui::Label::new(egui::RichText::new(text).size(13.0).color(ACCENT)).truncate())
+                            .on_hover_text(if *browser_failed { "Браузер не открылся. Скопируйте ссылку." } else { url.as_str() });
+                        let label = if *copied { "Скопировано" } else { "Копировать" };
+                        ui.spacing_mut().interact_size.y = copy_rect.height();
+                        if ui.put(copy_rect, egui::Button::new(egui::RichText::new(label).size(12.0).color(BG)).fill(ACCENT).corner_radius(6).truncate()).on_hover_text(url.as_str()).clicked() {
+                            *copied = Clipboard::new().and_then(|mut clipboard| clipboard.set_text(url.as_str())).is_ok();
+                        }
+                        dismiss = upload_close_button(ui, close_rect);
+                    }
+                    UploadNotice::Failed { message } => {
+                        ui.put(label_to(close_rect.left() - gap), egui::Label::new(egui::RichText::new("Не удалось загрузить").color(Color32::from_rgb(255,171,157))).truncate()).on_hover_text(message.as_str());
+                        dismiss = upload_close_button(ui, close_rect);
+                    }
+                }
             });
+            if dismiss {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                notify(&sender, WorkerMessage::DismissUpload(notice.clone()));
+            }
             ctx.request_repaint_after(Duration::from_millis(250));
         },
     );

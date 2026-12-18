@@ -12,6 +12,7 @@ use url::Url;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum ImageHost {
     GoRe,
+    GoReMirror,
     ImgLink,
     Catbox,
     Litterbox,
@@ -23,6 +24,7 @@ impl ImageHost {
     pub(crate) fn label(self) -> &'static str {
         match self {
             Self::GoRe => "go-re.ru",
+            Self::GoReMirror => "p.go-re.ru",
             Self::ImgLink => "ImgLink",
             Self::Catbox => "Catbox",
             Self::Litterbox => "Litterbox",
@@ -43,6 +45,7 @@ impl ImageHost {
     ) -> Result<String, RequestError> {
         let (endpoint, field, params): (&str, &str, &[&str]) = match self {
             Self::GoRe => ("https://go-re.ru/api.php?mode=media", "files[]", &[]),
+            Self::GoReMirror => ("https://p.go-re.ru/api.php?mode=media", "files[]", &[]),
             Self::ImgLink => (
                 "https://imglink.cc/api/upload",
                 "file",
@@ -105,6 +108,7 @@ impl ImageHost {
                 http_url(&body, None).filter(|url| url.host_str() == Some("litter.catbox.moe"))
             }
             Self::GoRe => response_url(&body, Some("https://go-re.ru/"), None),
+            Self::GoReMirror => response_url(&body, Some("https://p.go-re.ru/"), None),
         };
         url.map(|url| url.to_string()).ok_or_else(|| {
             RequestError::new(
@@ -141,29 +145,33 @@ fn share_with(
     preferred: ImageHost,
     use_fallback: bool,
     mut upload: impl FnMut(ImageHost) -> Result<String, RequestError>,
-    mut shorten: impl FnMut(&str, bool) -> Option<String>,
+    mut shorten: impl FnMut(&str, GoReAvailability) -> Option<String>,
 ) -> Result<UploadedLink, String> {
-    let order = std::iter::once(preferred).chain(
-        [
-            ImageHost::ImgLink,
-            ImageHost::GoRe,
-            ImageHost::Catbox,
-            ImageHost::Litterbox,
-        ]
+    let external = std::iter::once(preferred)
+        .chain(
+            [ImageHost::ImgLink, ImageHost::Catbox, ImageHost::Litterbox]
+                .into_iter()
+                .filter(|&host| host != preferred),
+        )
+        .filter(|host| use_fallback && !matches!(host, ImageHost::GoRe | ImageHost::GoReMirror));
+    let order = [ImageHost::GoRe, ImageHost::GoReMirror]
         .into_iter()
-        .filter(|&host| use_fallback && host != preferred),
-    );
-    let mut go_re_unreachable = false;
+        .chain(external);
+    let mut availability = GoReAvailability::default();
     let mut errors = Vec::new();
     for host in order {
         match upload(host) {
             Ok(direct) => {
-                let url = shorten(&direct, go_re_unreachable).unwrap_or(direct);
+                let url = shorten(&direct, availability).unwrap_or(direct);
                 return Ok(UploadedLink { host, url });
             }
             Err(error) => {
-                if host == ImageHost::GoRe && error.unreachable {
-                    go_re_unreachable = true;
+                if error.unreachable {
+                    match host {
+                        ImageHost::GoRe => availability.primary_unreachable = true,
+                        ImageHost::GoReMirror => availability.mirror_unreachable = true,
+                        _ => {}
+                    }
                 }
                 errors.push(format!("{}: {}", host.label(), error.detail));
             }
@@ -172,8 +180,14 @@ fn share_with(
     Err(errors.join(" · "))
 }
 
-fn shorten(direct: &str, go_re_unreachable: bool) -> Option<String> {
-    let run = |endpoint, host, get, format| {
+#[derive(Clone, Copy, Default)]
+struct GoReAvailability {
+    primary_unreachable: bool,
+    mirror_unreachable: bool,
+}
+
+fn shorten(direct: &str, availability: GoReAvailability) -> Option<String> {
+    shorten_with(availability, |endpoint, host, get, format| {
         let mut command = curl(4, 9);
         command.args(["--data-urlencode", &format!("url={direct}")]);
         if get {
@@ -184,28 +198,45 @@ fn shorten(direct: &str, go_re_unreachable: bool) -> Option<String> {
         }
         command.arg(endpoint);
         let body = request(command).ok()?;
-        let url = response_url(&body, None, Some(direct))?;
-        (url.host_str() == Some(host)).then(|| url.to_string())
-    };
-    (!go_re_unreachable)
-        .then(|| {
-            run(
-                "https://go-re.ru/api.php?mode=short",
-                "go-re.ru",
-                false,
-                Some("format=text"),
-            )
-        })
-        .flatten()
-        .or_else(|| {
-            run(
-                "https://is.gd/create.php",
-                "is.gd",
-                true,
-                Some("format=simple"),
-            )
-        })
-        .or_else(|| run("https://clck.ru/--", "clck.ru", true, None))
+        let base = format!("https://{host}/");
+        let url = response_url(&body, Some(&base), Some(direct))?;
+        (url.host_str() == Some(host)
+            || (host == "p.go-re.ru" && url.host_str() == Some("go-re.ru")))
+        .then(|| url.to_string())
+    })
+}
+
+fn shorten_with(
+    availability: GoReAvailability,
+    mut run: impl FnMut(&str, &str, bool, Option<&str>) -> Option<String>,
+) -> Option<String> {
+    if !availability.primary_unreachable {
+        if let Some(url) = run(
+            "https://go-re.ru/api.php?mode=short",
+            "go-re.ru",
+            false,
+            Some("format=text"),
+        ) {
+            return Some(url);
+        }
+    }
+    if !availability.mirror_unreachable {
+        if let Some(url) = run(
+            "https://p.go-re.ru/api.php?mode=short",
+            "p.go-re.ru",
+            false,
+            Some("format=text"),
+        ) {
+            return Some(url);
+        }
+    }
+    run(
+        "https://is.gd/create.php",
+        "is.gd",
+        true,
+        Some("format=simple"),
+    )
+    .or_else(|| run("https://clck.ru/--", "clck.ru", true, None))
 }
 
 struct RequestError {
@@ -313,11 +344,12 @@ fn parse_result(result: std::process::Output) -> Result<String, RequestError> {
     let status = status.parse::<u16>().unwrap_or_default();
     if !result.status.success() {
         let code = result.status.code().unwrap_or_default();
-        let unreachable = matches!(code, 5..=7)
+        let unreachable = matches!(code, 5..=7 | 35 | 51 | 60)
             || (code == 28 && status == 0 && tls_ready.parse::<f64>() == Ok(0.0));
         let detail = match code {
             5 | 6 => "Не удалось найти адрес сервиса".to_owned(),
             7 => "Не удалось подключиться".to_owned(),
+            51 | 60 => "Не удалось проверить сертификат HTTPS".to_owned(),
             28 if unreachable => "Сервис не ответил при подключении".to_owned(),
             28 => "Сервис не успел завершить запрос".to_owned(),
             _ => String::from_utf8_lossy(&result.stderr)
@@ -443,7 +475,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn defaults_use_imglink_after_timeout_and_skip_second_connection_to_go_re() {
+    fn defaults_use_imglink_after_both_go_re_endpoints_fail() {
         let mut attempted = Vec::new();
         let direct = "https://imglink.cc/cdn/probe.png";
         let result = share_with(
@@ -452,7 +484,7 @@ mod tests {
             |host| {
                 attempted.push(host);
                 match host {
-                    ImageHost::GoRe => Err(RequestError {
+                    ImageHost::GoRe | ImageHost::GoReMirror => Err(RequestError {
                         detail: "timeout".into(),
                         unreachable: true,
                     }),
@@ -460,14 +492,18 @@ mod tests {
                     _ => panic!("unexpected extra upload"),
                 }
             },
-            |url, go_re_unreachable| {
+            |url, availability| {
                 assert_eq!(url, direct);
-                assert!(go_re_unreachable);
+                assert!(availability.primary_unreachable);
+                assert!(availability.mirror_unreachable);
                 None
             },
         )
         .unwrap();
-        assert_eq!(attempted, [ImageHost::GoRe, ImageHost::ImgLink]);
+        assert_eq!(
+            attempted,
+            [ImageHost::GoRe, ImageHost::GoReMirror, ImageHost::ImgLink]
+        );
         assert_eq!(result.host, ImageHost::ImgLink);
         assert_eq!(result.url, direct);
     }
@@ -478,12 +514,13 @@ mod tests {
             ImageHost::GoRe,
             true,
             |host| match host {
-                ImageHost::GoRe => Err(RequestError::new("HTTP 503")),
+                ImageHost::GoRe | ImageHost::GoReMirror => Err(RequestError::new("HTTP 503")),
                 ImageHost::ImgLink => Ok("https://imglink.cc/cdn/probe.png".into()),
                 _ => panic!("unexpected extra upload"),
             },
-            |_, go_re_unreachable| {
-                assert!(!go_re_unreachable);
+            |_, availability| {
+                assert!(!availability.primary_unreachable);
+                assert!(!availability.mirror_unreachable);
                 Some("https://go-re.ru/abc".into())
             },
         )
@@ -492,20 +529,63 @@ mod tests {
     }
 
     #[test]
-    fn selected_host_is_respected_when_fallback_is_off() {
+    fn disabling_external_hosts_keeps_both_go_re_attempts() {
+        let mut attempted = Vec::new();
         let result = share_with(
             ImageHost::Catbox,
             false,
             |host| {
-                assert_eq!(host, ImageHost::Catbox);
+                attempted.push(host);
                 Err(RequestError::new("HTTP 412: Invalid uploader"))
             },
             |_, _| panic!("should not shorten when upload failed"),
         );
-        assert_eq!(
-            result.err().as_deref(),
-            Some("Catbox: HTTP 412: Invalid uploader")
+        assert!(result.is_err());
+        assert_eq!(attempted, [ImageHost::GoRe, ImageHost::GoReMirror]);
+    }
+
+    #[test]
+    fn mirror_success_precedes_even_manually_selected_external_host() {
+        let mut attempted = Vec::new();
+        let result = share_with(
+            ImageHost::Catbox,
+            true,
+            |host| {
+                attempted.push(host);
+                match host {
+                    ImageHost::GoRe => Err(RequestError::new("HTTP 503")),
+                    ImageHost::GoReMirror => Ok("https://p.go-re.ru/media/test.png".into()),
+                    _ => panic!("unexpected external upload"),
+                }
+            },
+            |_, _| None,
+        )
+        .unwrap();
+        assert_eq!(result.host, ImageHost::GoReMirror);
+        assert_eq!(attempted, [ImageHost::GoRe, ImageHost::GoReMirror]);
+    }
+
+    #[test]
+    fn shortening_uses_mirror_before_public_services_and_skips_unreachable_endpoints() {
+        let mut attempted = Vec::new();
+        let result = shorten_with(GoReAvailability::default(), |_, host, _, _| {
+            attempted.push(host.to_owned());
+            (host == "p.go-re.ru").then(|| "https://p.go-re.ru/abc".to_owned())
+        });
+        assert_eq!(result.as_deref(), Some("https://p.go-re.ru/abc"));
+        assert_eq!(attempted, ["go-re.ru", "p.go-re.ru"]);
+        attempted.clear();
+        shorten_with(
+            GoReAvailability {
+                primary_unreachable: true,
+                mirror_unreachable: true,
+            },
+            |_, host, _, _| {
+                attempted.push(host.to_owned());
+                None
+            },
         );
+        assert_eq!(attempted, ["is.gd", "clck.ru"]);
     }
 
     #[test]
