@@ -1,6 +1,6 @@
 [package]
 name = "reimg"
-version = "2.0.4"
+version = "2.1.1"
 edition = "2021"
 description = "Lightweight Rust screenshot utility for Windows"
 

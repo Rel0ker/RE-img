@@ -1,4 +1,10 @@
-use std::{os::windows::process::CommandExt, path::Path, process::Command};
+use std::{
+    io::{BufReader, Read},
+    os::windows::process::CommandExt,
+    path::Path,
+    process::{Command, Stdio},
+    thread,
+};
 
 use serde_json::Value;
 use url::Url;
@@ -30,7 +36,11 @@ impl ImageHost {
             .unwrap_or(Self::GoRe)
     }
 
-    fn upload(self, path: &Path) -> Result<String, RequestError> {
+    fn upload(
+        self,
+        path: &Path,
+        progress: &mut impl FnMut(u8, String),
+    ) -> Result<String, RequestError> {
         let (endpoint, field, params): (&str, &str, &[&str]) = match self {
             Self::GoRe => ("https://go-re.ru/api.php?mode=media", "files[]", &[]),
             Self::ImgLink => (
@@ -65,7 +75,14 @@ impl ImageHost {
             .current_dir(directory)
             .args(["--form", &format!("{field}=@{file};type=image/png")]);
 
-        let body = request(command)?;
+        progress(5, format!("Подключение · {}", self.label()));
+        let body = request_with_progress(command, |percent| {
+            progress(
+                5 + (u16::from(percent) * 80 / 100) as u8,
+                format!("Загрузка · {}", self.label()),
+            );
+        })?;
+        progress(85, format!("Ответ получен · {}", self.label()));
         let url = match self {
             Self::ImgLink => serde_json::from_str::<Value>(&body)
                 .ok()
@@ -106,8 +123,18 @@ pub(crate) fn share(
     path: &Path,
     preferred: ImageHost,
     use_fallback: bool,
+    mut progress: impl FnMut(u8, String),
 ) -> Result<UploadedLink, String> {
-    share_with(preferred, use_fallback, |host| host.upload(path), shorten)
+    let progress = std::cell::RefCell::new(&mut progress);
+    share_with(
+        preferred,
+        use_fallback,
+        |host| host.upload(path, &mut **progress.borrow_mut()),
+        |url, unreachable| {
+            (progress.borrow_mut())(90, "Создаём короткую ссылку".into());
+            shorten(url, unreachable)
+        },
+    )
 }
 
 fn share_with(
@@ -219,6 +246,67 @@ fn request(mut command: Command) -> Result<String, RequestError> {
     let result = command
         .output()
         .map_err(|error| RequestError::new(format!("Не удалось запустить curl.exe: {error}")))?;
+    parse_result(result)
+}
+
+fn request_with_progress(
+    mut command: Command,
+    mut progress: impl FnMut(u8),
+) -> Result<String, RequestError> {
+    // curl's standard progress meter includes the percentage of the request body sent.
+    command
+        .args(["--no-silent"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command
+        .spawn()
+        .map_err(|error| RequestError::new(format!("Не удалось запустить curl.exe: {error}")))?;
+    let stdout = child.stdout.take().unwrap();
+    let reader = thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let _ = BufReader::new(stdout).read_to_end(&mut bytes);
+        bytes
+    });
+    let mut stderr = Vec::new();
+    let mut line = Vec::new();
+    let mut last = None;
+    for byte in BufReader::new(child.stderr.take().unwrap())
+        .bytes()
+        .map_while(Result::ok)
+    {
+        if matches!(byte, b'\r' | b'\n') {
+            let value = String::from_utf8_lossy(&line);
+            let fields: Vec<_> = value.split_whitespace().collect();
+            // Newer curl versions omit time columns for fast transfers.
+            if fields.len() >= 8 && fields[0].parse::<u8>().is_ok() {
+                if let Ok(percent) = fields[4].parse::<u8>() {
+                    if last != Some(percent) {
+                        last = Some(percent);
+                        progress(percent.min(100));
+                    }
+                }
+            } else if value.starts_with("curl:") {
+                stderr.extend_from_slice(&line);
+                stderr.push(b'\n');
+            }
+            line.clear();
+        } else {
+            line.push(byte);
+        }
+    }
+    stderr.extend_from_slice(&line);
+    let status = child
+        .wait()
+        .map_err(|error| RequestError::new(error.to_string()))?;
+    let stdout = reader.join().unwrap_or_default();
+    parse_result(std::process::Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
+fn parse_result(result: std::process::Output) -> Result<String, RequestError> {
     let output = String::from_utf8_lossy(&result.stdout);
     let (body, metrics) = output.rsplit_once('\n').unwrap_or((&output, ""));
     let (status, tls_ready) = metrics.trim().split_once(' ').unwrap_or(("", ""));

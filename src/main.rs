@@ -45,24 +45,24 @@ use windows_sys::Win32::{
             DispatchMessageW, GetCursorPos, GetForegroundWindow, GetMessageW, GetSystemMetrics,
             GetWindow, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
             LoadImageW, PeekMessageW, PostMessageW, RegisterClassW, SetForegroundWindow,
-            SetWindowPos, TrackPopupMenu, TranslateMessage, GW_HWNDNEXT, HWND_MESSAGE,
-            HWND_TOPMOST, IMAGE_ICON, LR_DEFAULTSIZE, LR_LOADFROMFILE, MF_STRING, MSG, PM_REMOVE,
-            SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
-            SWP_NOACTIVATE, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, WM_APP, WM_HOTKEY,
-            WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WNDCLASSW,
+            SetWindowPos, TrackPopupMenu, TranslateMessage, GW_HWNDNEXT, HWND_TOPMOST, IMAGE_ICON,
+            LR_DEFAULTSIZE, LR_LOADFROMFILE, MF_STRING, MSG, PM_REMOVE, SM_CXVIRTUALSCREEN,
+            SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_NOACTIVATE,
+            TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, WM_APP, WM_HOTKEY, WM_LBUTTONUP,
+            WM_NULL, WM_RBUTTONUP, WNDCLASSW,
         },
     },
 };
 
 const WINDOW_TITLE: &str = "RE:img";
 const OVERLAY_TITLE: &str = "RE:img — захват";
-const BG: Color32 = Color32::from_rgb(12, 16, 24);
-const CARD: Color32 = Color32::from_rgb(26, 32, 43);
-const CARD_ALT: Color32 = Color32::from_rgb(35, 44, 59);
-const FG: Color32 = Color32::from_rgb(247, 248, 252);
-const MUTED: Color32 = Color32::from_rgb(176, 186, 203);
-const ACCENT: Color32 = Color32::from_rgb(166, 178, 255);
-const OUTLINE: Color32 = Color32::from_rgb(54, 65, 87);
+const BG: Color32 = Color32::from_gray(23);
+const CARD: Color32 = Color32::from_gray(32);
+const CARD_ALT: Color32 = Color32::from_gray(44);
+const FG: Color32 = Color32::from_gray(246);
+const MUTED: Color32 = Color32::from_gray(171);
+const ACCENT: Color32 = Color32::from_rgb(255, 143, 57);
+const OUTLINE: Color32 = Color32::from_gray(65);
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
@@ -138,6 +138,11 @@ struct Overlay {
 
 enum WorkerMessage {
     Hotkey,
+    TrayCapture(CaptureMode, Option<Rect>),
+    TrayNative,
+    UploadProgress(u8, String),
+    DismissUpload(Arc<Mutex<UploadNotice>>),
+    BrowserFailed(String),
     NativeImage(RgbaImage),
     NativeCancelled,
     ShowMain,
@@ -160,6 +165,22 @@ enum CaptureAction {
     Save,
     Copy,
     Link,
+}
+
+enum UploadNotice {
+    Running {
+        percent: u8,
+        message: String,
+    },
+    Ready {
+        url: String,
+        expires: Instant,
+        copied: bool,
+        browser_failed: bool,
+    },
+    Failed {
+        message: String,
+    },
 }
 
 enum ImageOutcome {
@@ -187,6 +208,7 @@ struct ReimgApp {
     applying_settings: bool,
     uploading: bool,
     upload_monitor: Option<RECT>,
+    upload_notice: Option<Arc<Mutex<UploadNotice>>>,
     selected_tab: usize,
     capture_pending: bool,
     restore_main: bool,
@@ -208,13 +230,13 @@ impl ReimgApp {
         let mut visuals = egui::Visuals::dark();
         visuals.panel_fill = BG;
         visuals.window_fill = CARD;
-        visuals.extreme_bg_color = Color32::from_rgb(16, 21, 30);
+        visuals.extreme_bg_color = Color32::from_gray(19);
         visuals.faint_bg_color = CARD_ALT;
         visuals.widgets.noninteractive.bg_fill = CARD;
         visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, FG);
         visuals.widgets.inactive.bg_fill = CARD_ALT;
         visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, FG);
-        visuals.widgets.hovered.bg_fill = Color32::from_rgb(54, 65, 87);
+        visuals.widgets.hovered.bg_fill = OUTLINE;
         visuals.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, FG);
         visuals.widgets.active.bg_fill = ACCENT;
         visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, FG);
@@ -238,7 +260,7 @@ impl ReimgApp {
                     .insert(id, egui::FontId::proportional(size));
             }
             style.visuals.widgets.inactive.weak_bg_fill = CARD_ALT;
-            style.visuals.widgets.hovered.weak_bg_fill = Color32::from_rgb(54, 65, 87);
+            style.visuals.widgets.hovered.weak_bg_fill = OUTLINE;
             style.visuals.widgets.active.weak_bg_fill = ACCENT;
             for widget in [
                 &mut style.visuals.widgets.inactive,
@@ -274,6 +296,7 @@ impl ReimgApp {
             applying_settings: false,
             uploading: false,
             upload_monitor: None,
+            upload_notice: None,
             selected_tab: 0,
             capture_pending: false,
             restore_main: true,
@@ -326,6 +349,15 @@ impl ReimgApp {
     }
 
     fn begin_capture(&mut self, ctx: &egui::Context, mode: CaptureMode) {
+        self.begin_capture_with_target(ctx, mode, foreground_rect());
+    }
+
+    fn begin_capture_with_target(
+        &mut self,
+        ctx: &egui::Context,
+        mode: CaptureMode,
+        target: Option<Rect>,
+    ) {
         if self.overlay.is_some()
             || self.capture_pending
             || self.native_pending
@@ -334,13 +366,16 @@ impl ReimgApp {
             return;
         }
         self.stop_listening();
-        let target = foreground_rect();
         let monitor = active_monitor_bounds();
         self.restore_main =
             self.main_visible && !ctx.input(|i| i.viewport().minimized.unwrap_or(false));
         self.capture_pending = true;
         cloak_main(true);
-        let delay = if self.restore_main { 90 } else { 0 };
+        let delay = if self.restore_main || self.upload_notice.is_some() {
+            90
+        } else {
+            30
+        };
         let sender = self.sender.clone();
         thread::spawn(move || {
             thread::sleep(Duration::from_millis(delay));
@@ -468,7 +503,19 @@ impl ReimgApp {
                 return;
             }
             self.uploading = true;
+            self.main_visible = false;
+            cloak_main(true);
+            if let Some(ctx) = APP_CONTEXT.get() {
+                ctx.send_viewport_cmd_to(
+                    egui::ViewportId::ROOT,
+                    egui::ViewportCommand::Visible(false),
+                );
+            }
             self.upload_monitor = active_monitor_bounds();
+            self.upload_notice = Some(Arc::new(Mutex::new(UploadNotice::Running {
+                percent: 0,
+                message: "Подготавливаем снимок".into(),
+            })));
             self.status = "Загружаю изображение…".into();
         }
         let settings = self.settings.clone();
@@ -480,7 +527,7 @@ impl ReimgApp {
                     .ok_or_else(|| "Выделенная область пуста.".to_owned()),
                 None => Ok(image),
             }
-            .and_then(|image| process_image(image, action, &settings, &history_dir));
+            .and_then(|image| process_image(image, action, &settings, &history_dir, &sender));
             notify(&sender, WorkerMessage::ImageFinished(action, result));
         });
     }
@@ -849,12 +896,14 @@ impl ReimgApp {
         let Some(shared) = self.overlay.take() else {
             return;
         };
-        if self.restore_main {
-            self.show_main(ctx);
-        } else {
-            cloak_main(false);
-        }
         let mut overlay = shared.lock().unwrap();
+        if overlay.action != Some(CaptureAction::Link) {
+            if self.restore_main {
+                self.show_main(ctx);
+            } else {
+                cloak_main(false);
+            }
+        }
         if let Some((action, rect)) = overlay.action.zip(overlay.selection) {
             self.perform_action(std::mem::take(&mut overlay.image), action, Some(rect));
             if action == CaptureAction::Link {
@@ -955,11 +1004,7 @@ impl ReimgApp {
                                     ui.painter().rect_filled(
                                         rect,
                                         12,
-                                        if hovered {
-                                            Color32::from_rgb(54, 65, 87)
-                                        } else {
-                                            CARD_ALT
-                                        },
+                                        if hovered { OUTLINE } else { CARD_ALT },
                                     );
                                     let area = rect.shrink(5.0);
                                     let dimensions =
@@ -981,18 +1026,38 @@ impl ReimgApp {
                                         }
                                     }
                                     if let Some(link) = &shot.link {
-                                        ui.horizontal(|ui| {
+                                        let (row, _) = ui.allocate_exact_size(
+                                            Vec2::new(rect.width(), 34.0),
+                                            egui::Sense::hover(),
+                                        );
+                                        let row = row.shrink2(Vec2::new(5.0, 0.0));
+                                        let gap = 6.0;
+                                        let split = row.right() - gap - 108.0;
+                                        let domain_rect = Rect::from_min_max(
+                                            row.min,
+                                            Pos2::new(split, row.bottom()),
+                                        );
+                                        let copy_rect = Rect::from_min_max(
+                                            Pos2::new(split + gap, row.top()),
+                                            row.max,
+                                        );
+                                        {
+                                            let mut ui =
+                                                ui.new_child(egui::UiBuilder::new().max_rect(row));
+                                            ui.set_clip_rect(ui.clip_rect().intersect(row));
+                                            ui.spacing_mut().interact_size.y = row.height();
+                                            ui.spacing_mut().button_padding = Vec2::new(7.0, 4.0);
                                             let host = link.host_str().unwrap_or("Ссылка");
                                             let label = egui::RichText::new(host).color(ACCENT);
                                             if ui
-                                                .add_sized(
-                                                    [100.0, 34.0],
+                                                .put(
+                                                    domain_rect,
                                                     egui::Button::new(label).truncate(),
                                                 )
                                                 .on_hover_text(link.as_str())
                                                 .clicked()
                                             {
-                                                if let Err(error) = webbrowser::open(link.as_str())
+                                                if let Err(error) = open_url_default(link.as_str())
                                                 {
                                                     self.status = format!(
                                                         "Не удалось открыть ссылку: {error}"
@@ -1000,9 +1065,13 @@ impl ReimgApp {
                                                 }
                                             }
                                             if ui
-                                                .add_sized(
-                                                    [102.0, 34.0],
-                                                    egui::Button::new("Копировать"),
+                                                .put(
+                                                    copy_rect,
+                                                    egui::Button::new(
+                                                        egui::RichText::new("Копировать")
+                                                            .size(14.0),
+                                                    )
+                                                    .truncate(),
                                                 )
                                                 .on_hover_text("Скопировать ссылку")
                                                 .clicked()
@@ -1018,7 +1087,7 @@ impl ReimgApp {
                                                     ),
                                                 };
                                             }
-                                        });
+                                        }
                                     }
                                 });
                             }
@@ -1047,6 +1116,40 @@ impl eframe::App for ReimgApp {
                     self.begin_capture(ctx, CaptureMode::Area)
                 }
                 WorkerMessage::Hotkey => {}
+                WorkerMessage::TrayCapture(mode, target) => {
+                    self.begin_capture_with_target(ctx, mode, target)
+                }
+                WorkerMessage::TrayNative => self.start_native_capture(),
+                WorkerMessage::UploadProgress(percent, message) => {
+                    if self.uploading {
+                        if let Some(notice) = &self.upload_notice {
+                            *notice.lock().unwrap() = UploadNotice::Running { percent, message };
+                        }
+                    }
+                }
+                WorkerMessage::DismissUpload(notice) => {
+                    if self
+                        .upload_notice
+                        .as_ref()
+                        .is_some_and(|active| Arc::ptr_eq(active, &notice))
+                    {
+                        self.upload_notice = None;
+                    }
+                }
+                WorkerMessage::BrowserFailed(url) => {
+                    if let Some(notice) = &self.upload_notice {
+                        if let UploadNotice::Ready {
+                            url: current,
+                            browser_failed,
+                            ..
+                        } = &mut *notice.lock().unwrap()
+                        {
+                            if *current == url {
+                                *browser_failed = true;
+                            }
+                        }
+                    }
+                }
                 WorkerMessage::NativeImage(image) => {
                     self.native_pending = false;
                     self.native_image = Some(image);
@@ -1127,18 +1230,36 @@ impl eframe::App for ReimgApp {
                 WorkerMessage::ImageFinished(action, result) => {
                     if action == CaptureAction::Link {
                         self.uploading = false;
-                        self.upload_monitor = None;
+                        if let Some(notice) = &self.upload_notice {
+                            *notice.lock().unwrap() = match &result {
+                                Ok(ImageOutcome::Shared(link, _)) => UploadNotice::Ready {
+                                    url: link.url.clone(),
+                                    expires: Instant::now() + Duration::from_secs(60),
+                                    copied: false,
+                                    browser_failed: false,
+                                },
+                                Err(error) => UploadNotice::Failed {
+                                    message: error.clone(),
+                                },
+                                _ => UploadNotice::Failed {
+                                    message: "Не удалось создать ссылку".into(),
+                                },
+                            };
+                        }
                     }
                     self.status = match result {
                         Ok(ImageOutcome::Local(status)) => status,
                         Ok(ImageOutcome::Shared(link, history_error)) => {
                             let url = link.url;
-                            let mut status = match webbrowser::open(&url) {
-                                Ok(()) => format!("Ссылка открыта · {} · {url}", link.host.label()),
-                                Err(error) => {
-                                    format!("Не удалось открыть браузер ({error}): {url}")
+                            let mut status =
+                                format!("Ссылка готова · {} · {url}", link.host.label());
+                            let sender = self.sender.clone();
+                            let browser_url = url.clone();
+                            thread::spawn(move || {
+                                if open_url_default(&browser_url).is_err() {
+                                    notify(&sender, WorkerMessage::BrowserFailed(browser_url));
                                 }
-                            };
+                            });
                             if let Some(error) = history_error {
                                 status
                                     .push_str(&format!(" · Ссылка не записана в историю: {error}"));
@@ -1238,13 +1359,13 @@ impl eframe::App for ReimgApp {
         if self.overlay.is_some() {
             self.overlay_ui(ctx);
         }
-        if self.uploading {
-            upload_progress(
-                ctx,
-                self.upload_monitor,
-                self.main_visible && !ctx.input(|i| i.viewport().minimized.unwrap_or(false)),
-                self.overlay.is_some() || self.capture_pending || self.native_pending,
-            );
+        if let Some(notice) = self.upload_notice.clone() {
+            if matches!(&*notice.lock().unwrap(), UploadNotice::Ready { expires, .. } if Instant::now() >= *expires)
+            {
+                self.upload_notice = None;
+            } else if self.overlay.is_none() && !self.capture_pending && !self.native_pending {
+                upload_progress(ctx, self.upload_monitor, notice, self.sender.clone());
+            }
         }
     }
 }
@@ -1329,86 +1450,116 @@ fn crop_selection(image: &RgbaImage, rect: Rect) -> Option<RgbaImage> {
     Some(image::imageops::crop_imm(image, left, top, right - left, bottom - top).to_image())
 }
 
-fn upload_progress(ctx: &egui::Context, monitor: Option<RECT>, visible: bool, capturing: bool) {
-    if visible || capturing {
-        return;
+const UPLOAD_TITLE: &str = "RE:img — загрузка";
+
+fn taskbar_bounds(monitor: Option<RECT>) -> Option<RECT> {
+    if let Some(monitor) = monitor {
+        if let Some(work) = monitor_work_area(monitor) {
+            if monitor.bottom - work.bottom >= 24 {
+                return Some(RECT {
+                    left: monitor.left,
+                    top: work.bottom,
+                    right: monitor.right,
+                    bottom: monitor.bottom,
+                });
+            }
+        }
     }
-    let Some(work) = monitor
-        .or_else(active_monitor_bounds)
-        .and_then(monitor_work_area)
-    else {
+    use windows_sys::Win32::UI::WindowsAndMessaging::FindWindowW;
+    unsafe {
+        let bar = FindWindowW(wide("Shell_TrayWnd").as_ptr(), std::ptr::null());
+        let mut rect = RECT::default();
+        if !bar.is_null()
+            && GetWindowRect(bar, &mut rect) != 0
+            && rect.right - rect.left > rect.bottom - rect.top
+        {
+            return Some(rect);
+        }
+    }
+    let monitor = monitor.or_else(active_monitor_bounds)?;
+    Some(RECT {
+        top: monitor.bottom - 48,
+        ..monitor
+    })
+}
+
+fn upload_progress(
+    ctx: &egui::Context,
+    monitor: Option<RECT>,
+    notice: Arc<Mutex<UploadNotice>>,
+    sender: Sender<WorkerMessage>,
+) {
+    let Some(bar) = taskbar_bounds(monitor) else {
         return;
     };
     let ppp = ctx.pixels_per_point();
-    let size = Vec2::new(334.0, 76.0);
+    let height = ((bar.bottom - bar.top) as f32 / ppp).max(28.0);
+    let width = 392.0_f32.min((bar.right - bar.left) as f32 / ppp);
     ctx.show_viewport_deferred(
-        egui::ViewportId::from_hash_of("upload-progress"),
+        egui::ViewportId::from_hash_of(UPLOAD_TITLE),
         egui::ViewportBuilder::default()
-            .with_title("RE:img — загрузка")
-            .with_position([
-                (work.left + work.right) as f32 / (2.0 * ppp) - size.x / 2.0,
-                work.bottom as f32 / ppp - size.y - 16.0,
-            ])
-            .with_inner_size(size)
+            .with_title(UPLOAD_TITLE)
+            .with_position([bar.left as f32 / ppp, bar.top as f32 / ppp])
+            .with_inner_size([width, height])
             .with_decorations(false)
+            .with_clamp_size_to_monitor_size(false)
             .with_transparent(true)
             .with_always_on_top()
             .with_active(false)
             .with_taskbar(false)
             .with_resizable(false),
-        |ctx, _| {
-            egui::CentralPanel::default()
-                .frame(egui::Frame::new())
-                .show(ctx, |ui| {
-                    let rect = ui.max_rect().shrink(1.0);
-                    let painter = ui.painter();
-                    painter.rect(
-                        rect,
-                        20,
-                        CARD,
-                        Stroke::new(1.0_f32, OUTLINE),
-                        StrokeKind::Inside,
-                    );
-                    let icon = rect.left_top() + Vec2::new(31.0, 30.0);
-                    painter.circle_filled(icon, 14.0, Color32::from_rgb(44, 49, 80));
-                    let stroke = Stroke::new(1.8_f32, ACCENT);
-                    painter.line_segment(
-                        [icon + Vec2::new(0.0, 6.0), icon - Vec2::new(0.0, 6.0)],
-                        stroke,
-                    );
-                    painter.line_segment(
-                        [icon + Vec2::new(-4.0, -2.0), icon - Vec2::new(0.0, 6.0)],
-                        stroke,
-                    );
-                    painter.line_segment(
-                        [icon + Vec2::new(4.0, -2.0), icon - Vec2::new(0.0, 6.0)],
-                        stroke,
-                    );
-                    painter.text(
-                        rect.left_top() + Vec2::new(55.0, 30.0),
-                        egui::Align2::LEFT_CENTER,
-                        "Загружаем снимок",
-                        egui::FontId::proportional(16.0),
-                        FG,
-                    );
-                    let track = Rect::from_min_max(
-                        rect.left_bottom() + Vec2::new(17.0, -19.0),
-                        rect.right_bottom() + Vec2::new(-17.0, -14.0),
-                    );
-                    painter.rect_filled(track, 3, CARD_ALT);
-                    let t = (ctx.input(|input| input.time) * 0.8).fract() as f32;
-                    let length = track.width() * 0.28;
-                    let x = track.left() - length + t * (track.width() + length);
-                    let segment = Rect::from_min_size(
-                        Pos2::new(x, track.top()),
-                        Vec2::new(length, track.height()),
-                    )
-                    .intersect(track);
-                    if segment.is_positive() {
-                        painter.rect_filled(segment, 3, ACCENT);
+        move |ctx, _| {
+            let hwnd = window_for(UPLOAD_TITLE);
+            if !hwnd.is_null() {
+                let mut actual = RECT::default();
+                unsafe {
+                    if GetWindowRect(hwnd, &mut actual) != 0
+                        && (actual.left != bar.left || actual.top != bar.top || actual.bottom != bar.bottom) {
+                        SetWindowPos(hwnd, HWND_TOPMOST, bar.left, bar.top, (width * ppp) as i32, bar.bottom - bar.top, SWP_NOACTIVATE);
+                    }
+                }
+            }
+            let mut state = notice.lock().unwrap();
+            let expired = matches!(&*state, UploadNotice::Ready { expires, .. } if Instant::now() >= *expires);
+            if expired || ctx.input(|i| i.viewport().close_requested()) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                notify(&sender, WorkerMessage::DismissUpload(notice.clone()));
+                return;
+            }
+            egui::CentralPanel::default().frame(egui::Frame::new()).show(ctx, |ui| {
+                let rect = ui.max_rect().shrink(1.0);
+                ui.painter().rect(rect, 9, CARD, Stroke::new(1.0_f32, OUTLINE), StrokeKind::Inside);
+                let body = rect.shrink2(Vec2::new(9.0, 3.0));
+                ui.allocate_new_ui(egui::UiBuilder::new().max_rect(body).layout(egui::Layout::left_to_right(egui::Align::Center)), |ui| {
+                    ui.spacing_mut().interact_size.y = (body.height() - 3.0).max(20.0);
+                    match &mut *state {
+                        UploadNotice::Running { percent, message } => {
+                            let text_width = (body.width() - 58.0).max(40.0);
+                            ui.add_sized([text_width, body.height()], egui::Label::new(egui::RichText::new(message.as_str()).size(13.0).color(FG)).truncate());
+                            ui.label(egui::RichText::new(format!("{percent}%")).size(15.0).strong().color(ACCENT));
+                            let track = Rect::from_min_max(rect.left_bottom() + Vec2::new(7.0, -4.0), rect.right_bottom() + Vec2::new(-7.0, -2.0));
+                            ui.painter().rect_filled(track, 1, CARD_ALT);
+                            let progress = Rect::from_min_size(track.min, Vec2::new(track.width() * f32::from(*percent) / 100.0, track.height()));
+                            ui.painter().rect_filled(progress, 1, ACCENT);
+                        }
+                        UploadNotice::Ready { url, copied, browser_failed, .. } => {
+                            let text = if *browser_failed { "100% · Ссылка готова" } else { "100% · Загружено" };
+                            ui.add_sized([(body.width() - 157.0).max(40.0), body.height()], egui::Label::new(egui::RichText::new(text).size(13.0).color(ACCENT)).truncate())
+                                .on_hover_text(if *browser_failed { "Браузер не открылся. Скопируйте ссылку." } else { url.as_str() });
+                            let label = if *copied { "Скопировано" } else { "Копировать" };
+                            if ui.add_sized([110.0, (body.height()-4.0).max(20.0)], egui::Button::new(egui::RichText::new(label).size(12.0).color(BG)).fill(ACCENT).corner_radius(6)).on_hover_text(url.as_str()).clicked() {
+                                *copied = Clipboard::new().and_then(|mut clipboard| clipboard.set_text(url.as_str())).is_ok();
+                            }
+                            if ui.small_button("×").clicked() { notify(&sender, WorkerMessage::DismissUpload(notice.clone())); }
+                        }
+                        UploadNotice::Failed { message } => {
+                            ui.add_sized([(body.width()-34.0).max(40.0), body.height()], egui::Label::new(egui::RichText::new("Не удалось загрузить").color(Color32::from_rgb(255,171,157))).truncate()).on_hover_text(message.as_str());
+                            if ui.small_button("×").clicked() { notify(&sender, WorkerMessage::DismissUpload(notice.clone())); }
+                        }
                     }
                 });
-            ctx.request_repaint_after(Duration::from_millis(32));
+            });
+            ctx.request_repaint_after(Duration::from_millis(250));
         },
     );
 }
@@ -1749,7 +1900,12 @@ unsafe extern "system" fn tray_wndproc(
             }
             AppendMenuW(menu, MF_STRING, 1, wide("Открыть RE:img").as_ptr());
             AppendMenuW(menu, MF_STRING, 2, wide("Выделить область").as_ptr());
+            AppendMenuW(menu, MF_STRING, 4, wide("Весь экран").as_ptr());
+            AppendMenuW(menu, MF_STRING, 5, wide("Активное окно").as_ptr());
+            AppendMenuW(menu, MF_STRING, 6, wide("Выделение Windows").as_ptr());
+            AppendMenuW(menu, 0x800, 0, std::ptr::null());
             AppendMenuW(menu, MF_STRING, 3, wide("Выход").as_ptr());
+            let target = foreground_rect();
             let mut point = POINT::default();
             GetCursorPos(&mut point);
             SetForegroundWindow(hwnd);
@@ -1766,7 +1922,10 @@ unsafe extern "system" fn tray_wndproc(
             PostMessageW(hwnd, WM_NULL, 0, 0);
             match command {
                 1 => Some(WorkerMessage::ShowMain),
-                2 => Some(WorkerMessage::Hotkey),
+                2 => Some(WorkerMessage::TrayCapture(CaptureMode::Area, target)),
+                4 => Some(WorkerMessage::TrayCapture(CaptureMode::Screen, target)),
+                5 => Some(WorkerMessage::TrayCapture(CaptureMode::App, target)),
+                6 => Some(WorkerMessage::TrayNative),
                 3 => {
                     Shell_NotifyIconW(
                         NIM_DELETE,
@@ -1777,6 +1936,11 @@ unsafe extern "system" fn tray_wndproc(
                             ..Default::default()
                         },
                     );
+                    // A hidden main viewport may not process its close event immediately.
+                    thread::spawn(|| {
+                        thread::sleep(Duration::from_millis(1200));
+                        std::process::exit(0);
+                    });
                     Some(WorkerMessage::Exit)
                 }
                 _ => None,
@@ -1803,7 +1967,7 @@ fn start_tray(sender: Sender<WorkerMessage>) {
         };
         RegisterClassW(&class);
         let hwnd = CreateWindowExW(
-            0,
+            0x00000080, // WS_EX_TOOLWINDOW
             class_name.as_ptr(),
             class_name.as_ptr(),
             0,
@@ -1811,7 +1975,7 @@ fn start_tray(sender: Sender<WorkerMessage>) {
             0,
             0,
             0,
-            HWND_MESSAGE,
+            std::ptr::null_mut(),
             std::ptr::null_mut(),
             hinstance,
             std::ptr::null(),
@@ -2055,6 +2219,26 @@ fn history_paths(dir: &Path) -> Vec<PathBuf> {
     paths.into_iter().map(|(_, path)| path).collect()
 }
 
+fn open_url_default(url: &str) -> Result<(), String> {
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+    let result = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            wide("open").as_ptr(),
+            wide(url).as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    if result as isize > 32 {
+        Ok(())
+    } else {
+        Err("Windows не открыла ссылку".into())
+    }
+}
+
 fn open_path(path: &Path) -> Result<(), String> {
     use windows_sys::Win32::UI::Shell::ShellExecuteW;
     use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
@@ -2118,6 +2302,7 @@ fn process_image(
     action: CaptureAction,
     settings: &Settings,
     history: &Path,
+    sender: &Sender<WorkerMessage>,
 ) -> Result<ImageOutcome, String> {
     if action != CaptureAction::Save {
         let mut last_error = None;
@@ -2183,6 +2368,7 @@ fn process_image(
             &path,
             ImageHost::from_label(&settings.image_host),
             settings.use_upload_fallback(),
+            |percent, message| notify(sender, WorkerMessage::UploadProgress(percent, message)),
         );
         let _ = fs::remove_file(path);
         return result
@@ -2201,11 +2387,21 @@ fn main() -> eframe::Result<()> {
         use windows_sys::Win32::UI::WindowsAndMessaging::FindWindowExW;
         unsafe {
             let tray = FindWindowExW(
-                HWND_MESSAGE,
+                std::ptr::null_mut(),
                 std::ptr::null_mut(),
                 wide(TRAY_CLASS).as_ptr(),
                 std::ptr::null(),
             );
+            let tray = if tray.is_null() {
+                FindWindowExW(
+                    windows_sys::Win32::UI::WindowsAndMessaging::HWND_MESSAGE,
+                    std::ptr::null_mut(),
+                    wide(TRAY_CLASS).as_ptr(),
+                    std::ptr::null(),
+                )
+            } else {
+                tray
+            };
             if !tray.is_null() {
                 PostMessageW(tray, TRAY_OPEN, 0, 0);
             }
